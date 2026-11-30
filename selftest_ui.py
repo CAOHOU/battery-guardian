@@ -667,7 +667,9 @@ def run_claim_logging(root):
     orig_log = bg.log
     orig_read = bg.read_power
     orig_demo_pct = app.demo_pct
-    bg.log = lambda m: logs.append(m)
+    # **kw 必须收：log() 现在有 dedup= 关键字参数，替身签名对不上会
+    # 直接 TypeError（门禁抓到的，不是我想到的）。
+    bg.log = lambda m, **kw: logs.append(m)
     # demo_pct 不为空时 _on_claim_plugged 直接当「没插电」处理，
     # 走不到 read_power。这里要测真实分支，必须先置空。
     app.demo_pct = None
@@ -687,6 +689,37 @@ def run_claim_logging(root):
         app._on_claim_plugged()
         pump(root, 0.2)
         check("真插电时留痕", any("确认已插电" in m for m in logs), str(logs))
+
+        # 延迟复查（失败路径）：两次都读不到，才显示「还没插上」
+        logs.clear()
+        app._open_dialog()
+        pump(root, 0.3)
+        check("前置：确认框重新打开", app.dialog is not None)
+        bg.read_power = lambda: {"ac": False, "pct": 15, "secs": None,
+                                 "charging": False, "has_battery": True}
+        app._on_claim_plugged()
+        pump(root, 0.9)
+        check("两次都读不到才显示失败文案",
+              "还没插上" in app.btn.cget("text"), app.btn.cget("text"))
+        check("失败时确认框不关闭", app.dialog is not None)
+
+        # 延迟复查：点下去时 Windows 还没上报 AC，600ms 后读到了 → 算成功。
+        # 现场证据：29 天 188 次点击 0 次成功，最可能就是撞在这个延迟窗口里。
+        logs.clear()
+        seq = {"n": 0}
+
+        def flaky():
+            seq["n"] += 1
+            ac = seq["n"] > 1          # 第一次没插上，复查时插上了
+            return {"ac": ac, "pct": 15, "secs": None,
+                    "charging": ac, "has_battery": True}
+
+        bg.read_power = flaky
+        app._on_claim_plugged()
+        pump(root, 0.9)
+        check("600ms 后读到 AC 算成功",
+              any("延迟复查" in m for m in logs), str(logs))
+        check("延迟复查成功后确认框关闭", app.dialog is None)
     finally:
         bg.log = orig_log
         bg.read_power = orig_read

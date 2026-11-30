@@ -44,7 +44,7 @@ APP_NAME = "电量守护"
 # ---- 元信息：单一来源 ----------------------------------------------------
 # 改这里就够了。build_exe.bat 会读这几个常量自动生成 version_info.txt，
 # 让 exe 属性里的「公司 / 版权 / 版本」跟源码保持一致。
-__version__ = "1.1.1"
+__version__ = "1.1.2"
 __author__ = "CAOHOU"
 __license__ = "MIT"
 __year__ = "2026"
@@ -444,15 +444,68 @@ def _save_json(path, data):
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
-        os.replace(tmp, path)
+        # os.replace 失败通常是目标文件被短暂占用（杀毒扫描、备份工具、
+        # 用户拿编辑器打开着）。现场真出现过一次 WinError 5。
+        # 不重试的后果不是「这次没存上」，而是**静默丢数据**——用户看不到
+        # 任何提示，下次保存又覆盖回去，中间那段统计就永远没了。
+        for attempt in range(3):
+            try:
+                os.replace(tmp, path)
+                return True
+            except OSError:
+                if attempt == 2:
+                    raise
+                time.sleep(0.2)
     except Exception as e:
         log(f"保存失败 {path}: {e}")
+        return False
 
 
 def load_config():
     # 必须给副本：配置文件不存在时若直接返回模块级 DEFAULTS，
     # App 里对 cfg 的写入会污染全局默认值，后面 default_config() 都会跟着变。
-    return _sanitize_config(_load_json(CFG_PATH, default_config()))
+    raw = _load_json(CFG_PATH, default_config())
+    cfg = _sanitize_config(raw)
+    return _migrate_config(cfg, raw.get("config_rev") if isinstance(raw, dict) else None)
+
+
+# 配置版本号。**每次改动 DEFAULTS 里某个「已经可能被写进用户 config」的值，
+# 就把这个数 +1，并在 _MIGRATIONS 里加一条规则。**
+#
+# 为什么需要它：_sanitize_config() 优先读已保存的值，只有键不存在才用默认值。
+# 于是「改默认值」对老用户是完全空转的——config.json 里那个旧数字会一直赢。
+# 这不是理论问题：v1.1 把确认框放大间隔从 60 秒改成 30 秒，用户机器上的
+# config.json 仍写着 60.0，日志里四次放大间隔精确是 60 秒。
+CONFIG_REV = 2
+
+# rev 1 → 2：确认框放大间隔 60 秒 → 30 秒（v1.1 的改动，靠这里才真正落地）
+_MIGRATIONS = {
+    2: (("dialog_regrow_seconds", 60.0, 30.0),),
+}
+
+
+def _migrate_config(cfg, saved_rev):
+    """把「还是旧默认值」的键迁到新默认值。
+
+    **只动当前值恰好等于旧默认值的键。** 用户手动把间隔改成 90 秒的，
+    迁移不能覆盖——静默改写用户配置比不迁移更气人。
+    """
+    try:
+        rev = int(saved_rev) if saved_rev is not None else 1
+    except (TypeError, ValueError):
+        rev = 1
+    changed = []
+    for target in sorted(_MIGRATIONS):
+        if rev >= target:
+            continue
+        for key, old, new in _MIGRATIONS[target]:
+            if cfg.get(key) == old:
+                cfg[key] = new
+                changed.append(f"{key}: {old:g} → {new:g}")
+    cfg["config_rev"] = CONFIG_REV
+    if changed:
+        log("配置迁移 rev%d → rev%d：%s" % (rev, CONFIG_REV, "；".join(changed)))
+    return cfg
 
 
 def default_stats():
@@ -915,7 +968,7 @@ def set_autostart(on):
         return False
 
 
-def log(msg):
+def _log_write(line):
     try:
         _ensure_dirs()
         # 轮转：开机自启之后这个文件是长期 append 的，不切会一直涨
@@ -928,9 +981,48 @@ def log(msg):
         except OSError:
             pass
         with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(f"[{datetime.now():%Y-%m-%d %H:%M:%S}] {msg}\n")
+            f.write(line + "\n")
     except Exception:
         pass
+
+
+# 聚合中的重复消息：key -> [分钟, 首条时间戳, 次数, 消息]
+_LOG_PENDING = {}
+
+
+def _log_flush():
+    """把聚合中的消息落盘。顺序必须保持，所以任何普通日志之前都先 flush。"""
+    for key in list(_LOG_PENDING):
+        minute, ts, count, msg = _LOG_PENDING.pop(key)
+        if count > 1:
+            _log_write(f"[{ts}] {msg}（本分钟共 {count} 次）")
+        else:
+            _log_write(f"[{ts}] {msg}")
+
+
+def log(msg, dedup=None):
+    """写一行日志。
+
+    `dedup`：同 key、同一分钟内的重复消息只落一行，并记下次数。
+    现场证据：29 天 285 行里 188 行（66%）是同一句「声称已插电但未检测到」，
+    想知道「哪天出过事」得先过滤掉三分之二噪音。
+
+    **只合并日志，不合并行为。** 点击次数一次不少地算，只是写成一行；
+    被合并的只是排版，不是证据。跨分钟会自动分段，不会把两小时的点击
+    糊成一条。
+    """
+    now = datetime.now()
+    minute = now.strftime("%Y-%m-%d %H:%M")
+    if dedup is not None:
+        cur = _LOG_PENDING.get(dedup)
+        if cur is not None and cur[0] == minute:
+            cur[2] += 1
+            return
+        _log_flush()
+        _LOG_PENDING[dedup] = [minute, now.strftime("%Y-%m-%d %H:%M:%S"), 1, msg]
+        return
+    _log_flush()
+    _log_write(f"[{now:%Y-%m-%d %H:%M:%S}] {msg}")
 
 
 # ---------------------------------------------------------------- 放电速率估算
@@ -2157,16 +2249,45 @@ class App:
             self._mark_clean_day()
             self.render_hud()
             return
-        log(f"声称已插电但未检测到 pct={pct}")
-        self._shake()
+        log(f"声称已插电但未检测到 pct={pct}",
+            dedup=f"claim_fail:{pct}")
+        # 不要立刻判死。插上电源到 Windows 上报 AC 之间有延迟（驱动上报、
+        # 电源策略轮询），「插上就点」很容易撞在这个窗口里。
+        # 现场证据：29 天里这个按钮 188 次点击、0 次成功——如果只是用户点错，
+        # 不会一次都撞不上成功路径。
+        #
+        # 延迟 600ms 再读一次，用 token 合并连点：106 次点击只让最后一次做判定，
+        # 不会堆出 106 条定时器、也不会连抖 106 下。**但日志仍然每次点击都记**，
+        # 「忠实记录真实行为」这条不变——被合并的只是 UI 动作，不是证据。
+        self._claim_token = getattr(self, "_claim_token", 0) + 1
+        token = self._claim_token
         try:
+            self.dialog.after(600, lambda: self._claim_probe(token, pct))
+        except tk.TclError:
+            pass
+
+    def _claim_probe(self, token, pct):
+        """600ms 后复查一次 AC。读到就算成功，仍读不到才走失败界面。"""
+        if self.dialog is None:
+            return                      # 期间被别的路径关掉了（比如 tick 检测到插电）
+        if token != getattr(self, "_claim_token", 0):
+            return                      # 用户又点了，交给最新那次判定
+        try:
+            p = {"ac": False} if self.demo_pct is not None else read_power()
+            if p and p.get("ac"):
+                log(f"确认已插电（延迟复查）pct={pct}")
+                self._close_dialog()
+                self._mark_clean_day()
+                self.render_hud()
+                return
+            self._shake()
             self.tip.configure(text="检测到还没插电。插上电源后这个窗口会自己消失。",
                                fg=C["red"])
             self.btn.configure(text="还没插上 —— 再去试一次",
                                bg=C["red_bg"], fg=C["red"])
+            self.dialog.after(2600, self._restore_btn)
         except tk.TclError:
             pass
-        self.dialog.after(2600, self._restore_btn)
 
     def _restore_btn(self):
         if self.dialog and self.dialog.winfo_exists():
@@ -2185,7 +2306,8 @@ class App:
             # 这条日志是为了回答「它到底放大了没有」。原来 _push_dialog 不留痕，
             # 用户说「没感觉变大」时，日志里查不到任何证据。
             log(f"确认框放大到第 {self.dialog_grow} 档"
-                f"（宽 +{45 * self.dialog_grow}px）")
+                f"（宽 +{45 * self.dialog_grow}px）",
+                dedup=f"dialog_grow:{self.dialog_grow}")
             self._render_dialog()
         else:
             self._shake()
@@ -2816,6 +2938,27 @@ def _self_test_body():
         assert p is False, f"pinned={raw!r} 应净化成 False，实际 {p!r}"
     assert _sanitize_config({"pinned": "true"})["pinned"] is True
 
+    # 配置迁移：改了默认值必须能落到老用户身上，否则「调参」这个动作永远空转。
+    # 现场证据：用户 config.json 里 dialog_regrow_seconds 仍是 60.0，
+    # 日志里四次放大间隔精确 60 秒，v1.1 改成 30 秒等于没改。
+    _save_json(CFG_PATH, {"dialog_regrow_seconds": 60.0})       # 无 config_rev = rev1
+    c_mig = load_config()
+    assert c_mig["dialog_regrow_seconds"] == 30.0, \
+        f"旧默认值 60 应迁到 30，实际 {c_mig['dialog_regrow_seconds']}"
+    assert c_mig["config_rev"] == CONFIG_REV, c_mig.get("config_rev")
+
+    # 用户手改成 90 秒的不能被覆盖——静默改写用户配置比不迁移更气人
+    _save_json(CFG_PATH, {"dialog_regrow_seconds": 90.0})
+    c_keep = load_config()
+    assert c_keep["dialog_regrow_seconds"] == 90.0, \
+        f"用户手改的值不能动，实际 {c_keep['dialog_regrow_seconds']}"
+
+    # 已经是 rev2 的配置不再迁移：用户主动把间隔设回 60 秒是他的自由
+    _save_json(CFG_PATH, {"dialog_regrow_seconds": 60.0, "config_rev": CONFIG_REV})
+    c_done = load_config()
+    assert c_done["dialog_regrow_seconds"] == 60.0, \
+        f"已迁移过的配置不该再改，实际 {c_done['dialog_regrow_seconds']}"
+
     _stage("连续天数")
     # 连续天数：断一天必须从头计。delta == 1 改成 <= 2 会让断档也算连续。
     d0 = date(2026, 10, 30)
@@ -3400,6 +3543,53 @@ def _self_test_body():
     log("轮转测试")
     assert os.path.exists(LOG_PATH + ".1"), "超过 1MB 应轮转出 .1"
     assert os.path.getsize(LOG_PATH) < 10_000, "轮转后新日志应很小"
+
+    # 日志聚合：同一分钟内的重复消息只落一行，但次数必须记着。
+    # 现场证据：29 天 285 行里 188 行（66%）是同一句「声称已插电但未检测到」。
+    with open(LOG_PATH, "w", encoding="utf-8") as _f:
+        _f.write("")
+    for _ in range(5):
+        log("重复消息", dedup="t1")
+    log("换一条")                      # 普通日志会先把聚合中的刷出去
+    _txt = open(LOG_PATH, encoding="utf-8").read()
+    assert _txt.count("重复消息") == 1, f"同分钟重复应只落一行：\n{_txt}"
+    assert "本分钟共 5 次" in _txt, f"次数必须保留：\n{_txt}"
+    assert "换一条" in _txt, _txt
+
+    # 不同 key 不能互相吞掉：pct 变了就是不同的事件，要分开记
+    with open(LOG_PATH, "w", encoding="utf-8") as _f:
+        _f.write("")
+    log("甲", dedup="k:1")
+    log("乙", dedup="k:2")
+    log("收尾")
+    _txt = open(LOG_PATH, encoding="utf-8").read()
+    assert "甲" in _txt and "乙" in _txt, f"不同 key 不能合并：\n{_txt}"
+
+    # 保存重试：目标被短暂占用时不能一次失败就放弃（现场出现过 WinError 5）
+    _calls = {"n": 0}
+    _real_replace = os.replace
+
+    def _flaky_replace(a, b):
+        _calls["n"] += 1
+        if _calls["n"] < 3:
+            raise OSError(13, "injected busy")
+        return _real_replace(a, b)
+
+    os.replace = _flaky_replace
+    try:
+        ok_retry = _save_json(STATS_PATH, {"probe": 1})
+    finally:
+        os.replace = _real_replace
+    assert ok_retry is True, "第三次应成功"
+    assert _calls["n"] == 3, f"应恰好重试到第 3 次，实际 {_calls['n']} 次"
+
+    # 一直失败时：返回 False、记日志、不抛异常（调用方不该被存储问题打断）
+    os.replace = lambda a, b: (_ for _ in ()).throw(OSError(13, "injected busy"))
+    try:
+        ok_fail = _save_json(STATS_PATH, {"probe": 2})
+    finally:
+        os.replace = _real_replace
+    assert ok_fail is False, "持续失败应返回 False 而不是抛异常"
 
     # 账本里当天数据必须计入：`self.stats.get("today") or {}` 改成 and 会归零
     lg_today = Ledger(default_config(), {
