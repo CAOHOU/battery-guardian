@@ -41,10 +41,35 @@ from datetime import date, datetime, timedelta
 
 APP_NAME = "电量守护"
 
+
+def _force_utf8_console():
+    """把 stdout/stderr 强制成 UTF-8，避免在英文版 Windows 上打印中文就崩。
+
+    现场证据（CI 第一次运行就红）：GitHub 的 windows-latest 默认控制台编码是
+    cp1252，`print("[自检] 账本")` 直接抛
+    `UnicodeEncodeError: 'charmap' codec can't encode characters`。
+    这台机器因为是中文系统（cp936）才一直没暴露——**任何英文版 Windows
+    跑 `--self-test` 都会崩在这个 print 上**。
+
+    errors="replace" 是兜底：真遇到编码不了的字符，宁可显示成 ? 也不要中断自检。
+    exe（windowed）下 sys.stdout 是 None，所以先判空。
+    """
+    for stream in (sys.stdout, sys.stderr):
+        if stream is None:
+            continue
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass          # 老 Python / 被重定向成不支持 reconfigure 的对象
+
+
+_force_utf8_console()
+
+
 # ---- 元信息：单一来源 ----------------------------------------------------
 # 改这里就够了。build_exe.bat 会读这几个常量自动生成 version_info.txt，
 # 让 exe 属性里的「公司 / 版权 / 版本」跟源码保持一致。
-__version__ = "1.1.2"
+__version__ = "1.1.3"
 __author__ = "CAOHOU"
 __license__ = "MIT"
 __year__ = "2026"

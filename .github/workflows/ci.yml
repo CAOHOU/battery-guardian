@@ -22,6 +22,12 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 30
 
+    env:
+      # 双保险。battery_guardian.py 里已经调了 sys.stdout.reconfigure("utf-8")，
+      # 但 runner 的默认控制台是 cp1252，任何在 import 之前就 print 中文的步骤
+      # 仍会崩在 UnicodeEncodeError 上。第一次 CI 就是这么红的。
+      PYTHONUTF8: "1"
+
     steps:
       - uses: actions/checkout@v4
 
