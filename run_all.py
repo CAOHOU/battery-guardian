@@ -73,9 +73,41 @@ def commands(skip_mut):
     return cs
 
 
+def app_running():
+    """是否已有实例在跑。用产品自己的互斥量名判断，比查进程名可靠。
+
+    为什么必须先查：程序在放电时每 20 秒重写一次 stats.json，
+    「真实 data/ 未变」这条判据**不可能通过**。不先拦，
+    用户会看到一条红杠，然后去怀疑代码——而真正的原因是他正开着程序。
+    """
+    try:
+        import ctypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k32.CreateMutexW(None, False, "Local\\BatteryGuardian.SingleInstance")
+        err = ctypes.get_last_error()
+        if not h:
+            return False
+        k32.CloseHandle(h)
+        return err == 183          # ERROR_ALREADY_EXISTS
+    except Exception:
+        return False
+
+
 def main():
     skip_mut = "--skip-mutations" in sys.argv
     allow_no_data = "--allow-no-data-dir" in sys.argv
+
+    if app_running():
+        print("=" * 70)
+        print("门禁拒绝执行：检测到正在运行的 BatteryGuardian 实例。")
+        print()
+        print("原因：程序在放电时每 20 秒重写一次 stats.json，")
+        print("      「真实 data/ 未变」这条判据会永远判红——那不是代码问题。")
+        print("      另外打包校验要启动 exe，会被单实例锁挡住。")
+        print()
+        print("处理：托盘右键退出程序，再跑一次。")
+        print("=" * 70)
+        return 4
     src_before = sha(SRC)
     lines_before = len(open(SRC, encoding="utf-8").readlines())
     data_before = data_snapshot()

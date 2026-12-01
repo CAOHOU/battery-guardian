@@ -404,6 +404,135 @@ def run_force_expand(root):
     pump(root, 0.2)
 
 
+def run_escalation_l3(root):
+    """L3「该不该再放大」的决策——覆盖率报告指出的最大盲区。
+
+    原来 run_dialog_grow() 是**直接调 app._push_dialog()** 的，绕过了
+    _handle_escalation 里那个 `elif now >= self.dialog_next_push` 判断。
+    于是「放大之后长什么样」测了，「什么情况下该放大」没测：
+    把 >= 改成 >、或者把 dialog_next_push 的赋值删掉，212 条断言一条都不会红。
+    """
+    app = make_app(root, 18, "right")          # 18% 落在 dialog 档
+    pump(root, 0.5)
+    stage("L3 放大决策")
+
+    app.muted_until = 0
+    app._open_dialog()
+    pump(root, 0.3)
+    check("前置：确认框已弹出", app.dialog is not None)
+    check("前置：当前是 dialog 档", app.level == "dialog", app.level)
+
+    g0 = app.dialog_grow
+    # 还没到时间：不许动
+    app.dialog_next_push = time.time() + 60
+    app._handle_escalation(time.time())
+    pump(root, 0.2)
+    check("未到时间不放大", app.dialog_grow == g0, f"{g0} -> {app.dialog_grow}")
+
+    # 时间到了：必须放大一档
+    app.dialog_next_push = time.time() - 1
+    app._handle_escalation(time.time())
+    pump(root, 0.4)
+    check("到时间才放大", app.dialog_grow == g0 + 1, f"{g0} -> {app.dialog_grow}")
+
+    # 电量读不到时必须早退。这条防的是「pct=None 还继续往下判等级」：
+    # 就算 level 碰巧是 dialog、时间也到了，也不该拿未知电量去推动界面。
+    g1 = app.dialog_grow
+    app.power = {"ac": False, "pct": None, "secs": None,
+                 "charging": False, "has_battery": True}
+    app.level = "dialog"
+    app.dialog_next_push = time.time() - 1
+    app._handle_escalation(time.time())
+    pump(root, 0.2)
+    check("电量为 None 时不动作", app.dialog_grow == g1, f"{g1} -> {app.dialog_grow}")
+
+    teardown(app)
+    pump(root, 0.2)
+
+
+def run_hover_loop(root):
+    """hover 循环真的会调 expand/collapse，而不只是算出结论。
+
+    原来只测了 _hover_decision 这个纯函数，_hover_loop 里那两句
+    `self.expand()` / `self.collapse()` 一次都没执行过——把整个 elif 删掉
+    测试照样绿，而用户会看到浮条再也不收起。
+    """
+    app = make_app(root, 80, "right")          # 80% 高于锁定阈值，允许收起
+    pump(root, 0.6)
+    stage("hover 循环派发")
+
+    orig = app._hover_decision
+    try:
+        # 必须从「已收起」开始。否则 expand 那条断言是空的：
+        # app 建出来本来就是展开态，不管有没有调 expand() 都会通过。
+        # 这个漏洞是 A/B 抓出来的——把 if action == "expand" 改成 if False，
+        # 那条断言照样绿。
+        app.collapse()
+        pump(root, 1.2)
+        check("前置：已收起", app.collapsed)
+
+        app._hover_decision = lambda mx, my, now: "expand"
+        app._hover_loop()
+        pump(root, 0.6)
+        check("收到 expand 就展开", not app.collapsed)
+
+        # 收起这一条同理：必须先保证处于展开态，否则「已经收起了」会让
+        # collapse 断言无条件成立。用直接调 expand() 来铺前置条件，
+        # 不依赖上面那条派发是否正常——两条断言各自独立。
+        app.expand()
+        pump(root, 0.8)
+        check("前置：已展开", not app.collapsed)
+
+        app._hover_decision = lambda mx, my, now: "collapse"
+        app._hover_loop()
+        pump(root, 1.2)
+        check("收到 collapse 就收起", app.collapsed)
+
+        # 返回 None 时两边都不该动
+        app._hover_decision = lambda mx, my, now: None
+        before = app.collapsed
+        app._hover_loop()
+        pump(root, 0.4)
+        check("无动作时不改变状态", app.collapsed == before)
+    finally:
+        app._hover_decision = orig
+
+    teardown(app)
+    pump(root, 0.2)
+
+
+def run_esc_timer(root):
+    """ESC 长按计时必须能被抬手取消。
+
+    没测到的分支是 `if self._esc_timer:` 为真那一支——也就是
+    「按下后 1.5 秒内抬手」这个最常见的操作。删掉 after_cancel，
+    抬手后计时器仍会烧完并触发一次 ESC 动作。
+    """
+    app = make_app(root, 15, "right")
+    pump(root, 0.5)
+    stage("ESC 计时取消")
+    check("前置：确认框已弹出", app.dialog is not None)
+
+    app.muted_until = 0
+    app._esc_down(None)
+    check("按下后计时器已排上", app._esc_timer is not None)
+    app._esc_up(None)
+    check("抬手后计时器被取消", app._esc_timer is None)
+
+    # 只断言 _esc_timer is None 是不够的：删掉 after_cancel 之后那行赋值
+    # 照样把标志清成 None，测试还是绿。真正的行为是「计时不会烧完」——
+    # _esc_fire 会调 mute(30)，所以盯 muted_until。
+    pump(root, 1.8)                      # 超过 1.5 秒的计时长度
+    check("抬手后计时不会烧完触发", app.muted_until == 0, app.muted_until)
+
+    # 再抬手一次：没有计时器时不能抛异常（走 if 为假那一支）
+    app._esc_up(None)
+    check("重复抬手不抛异常", app._esc_timer is None)
+
+    teardown(app)
+    pump(root, 0.2)
+
+
 def run_dialog_grow(root):
     """「没插电的话，这个窗口会再大一圈」——这个承诺必须真的兑现。
 
@@ -1167,6 +1296,9 @@ def _main_body(tmp):
     run_geometry_clamp(root)
     run_ledger(root)
     run_hibernate_failed(root)
+    run_escalation_l3(root)
+    run_hover_loop(root)
+    run_esc_timer(root)
     run_dialog_grow(root)
     run_event_wiring(root)
     run_esc_escape(root)

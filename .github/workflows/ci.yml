@@ -1,0 +1,58 @@
+name: ci
+
+# 只跑「不依赖桌面」的门禁。
+#
+# 为什么不含 selftest_ui / selftest_layout：它们要真开 Tk 窗口，
+# GitHub 的 Windows runner 没有交互式桌面，能不能起窗口没有实测过。
+# 与其写一条可能一直红的步骤，不如把 6 条确定能跑的跑稳，
+# GUI 那两条留在本地 `run_all.py` 里。
+#
+# 也不含 selftest_verify：它要 dist/BatteryGuardian.exe，而 dist/ 是
+# .gitignore 里的构建产物，CI 上没有。
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  gate:
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          # 本地开发与打包用的是 3.14；setup-python 若尚未提供该版本，
+          # 改成 3.13 也能跑（代码没有用到 3.14 独有语法）。
+          python-version: "3.14"
+
+      - name: 环境自检
+        run: |
+          python -c "import sys, tkinter; print(sys.version); print('tkinter OK', tkinter.TkVersion)"
+
+      - name: 源码自检（212 条断言）
+        run: python battery_guardian.py --self-test
+
+      - name: 数据隔离回归（源码模式）
+        run: python selftest_isolation.py --source-only
+
+      - name: 变异 round2
+        run: python tests/mutations/_mutcheck_round2.py
+
+      - name: 变异 round3
+        run: python tests/mutations/_mutcheck_round3.py
+
+      - name: 变异 round4
+        run: python tests/mutations/_mutcheck_round4.py
+
+      - name: 源码必须被变异脚本完整还原
+        shell: bash
+        run: |
+          # 变异脚本会临时改坏 battery_guardian.py 再改回来。
+          # 任何一步中途崩了，这里就会红——避免"用改坏的源码通过 CI"。
+          git diff --exit-code -- battery_guardian.py
