@@ -471,8 +471,11 @@ def run_hover_loop(root):
         pump(root, 1.2)
         check("前置：已收起", app.collapsed)
 
+        # 不再手动调 _hover_loop()：它在 __init__ 里就以 120ms 周期跑起来了。
+        # 每条断言都等真实定时器 —— 这样「忘了重排 after」会让后面的状态切换
+        # 根本不发生，测试才会红。手动调 4 次只能证明派发分支能工作，
+        # 证明不了循环还活着（专家评审 C2：删掉 after 重排后 243 项仍全绿）。
         app._hover_decision = lambda mx, my, now: "expand"
-        app._hover_loop()
         pump(root, 0.6)
         check("收到 expand 就展开", not app.collapsed)
 
@@ -484,15 +487,23 @@ def run_hover_loop(root):
         check("前置：已展开", not app.collapsed)
 
         app._hover_decision = lambda mx, my, now: "collapse"
-        app._hover_loop()
         pump(root, 1.2)
         check("收到 collapse 就收起", app.collapsed)
+
+        # 第三次切换：证明循环还在被重排（前两次可能只是初始定时器的余波）
+        # 先把状态强制成「已收起」——否则上一条失败时状态还停在展开，
+        # 「再次展开」会无条件成立（A/B 抓到的空断言）。
+        app.collapse()
+        pump(root, 1.2)
+        check("前置：再次收起", app.collapsed)
+        app._hover_decision = lambda mx, my, now: "expand"
+        pump(root, 0.6)
+        check("循环仍在调度（再次展开）", not app.collapsed)
 
         # 返回 None 时两边都不该动
         app._hover_decision = lambda mx, my, now: None
         before = app.collapsed
-        app._hover_loop()
-        pump(root, 0.4)
+        pump(root, 0.5)
         check("无动作时不改变状态", app.collapsed == before)
     finally:
         app._hover_decision = orig
@@ -539,6 +550,18 @@ def run_thresholds_dialog(root):
     check("非法输入不改配置", app.cfg["thresholds"]["hint"] == 50,
           str(app.cfg["thresholds"]["hint"]))
     check("非法输入不关窗", app.thresh_win is not None)
+
+    # 非法：安全线填 0 → 等于关掉保底层，必须报错（H-1）
+    app._thresh_vars["hint"].set("50")
+    app._thresh_vars["fail_safe"].set("0")
+    app._save_thresholds()
+    pump(root, 0.1)
+    check("安全线 0 要报错", "安全线" in app._thresh_err.cget("text"),
+          app._thresh_err.cget("text"))
+    check("安全线 0 不改配置", app.cfg["thresholds"]["fail_safe"] == 8,
+          str(app.cfg["thresholds"]["fail_safe"]))
+    check("安全线 0 不关窗", app.thresh_win is not None)
+    app._thresh_vars["fail_safe"].set("8")
 
     # 合法：改安全线 8 → 5，落盘（demo 下 _save_cfg 不写盘，先关掉 demo）
     app.demo = False

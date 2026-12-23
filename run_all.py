@@ -10,13 +10,16 @@
   2. 真实 data/ 一个字节都没变（逐文件 hash）
 
 用法:
-    python run_all.py                    # 全部（含 3 个变异脚本，约 7 分钟）
-    python run_all.py --skip-mutations   # 只跑前 5 条（约 1 分钟）
+    python run_all.py                    # 全部（约 6 分钟；3 个变异脚本并行）
+    python run_all.py --skip-mutations   # 只跑前 5 条（约 1.5 分钟）
+    python run_all.py --serial           # 变异脚本改回串行（排查并行问题时用）
 """
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -58,19 +61,67 @@ def data_snapshot():
 
 
 def commands(skip_mut):
-    cs = [
+    """前 5 条串行命令。变异脚本不走这里——它们要并行跑在各自副本里。"""
+    return [
         ("源码自检", [PY, SRC, "--self-test"], 120),
         ("数据隔离回归", [PY, os.path.join(HERE, "selftest_isolation.py")], 300),
         ("界面冒烟", [PY, os.path.join(HERE, "selftest_ui.py")], 300),
         ("布局矩阵", [PY, os.path.join(HERE, "selftest_layout.py")], 300),
         ("打包数据安全", [PY, os.path.join(HERE, "selftest_verify.py")], 300),
     ]
-    if not skip_mut:
-        for r in (2, 3, 4):
-            cs.append((f"变异 round{r}",
-                       [PY, os.path.join(HERE, "tests", "mutations",
-                                         f"_mutcheck_round{r}.py")], 600))
-    return cs
+
+
+def _run(name, cmd, cwd, timeout):
+    """跑一条命令，返回统一的结果元组。"""
+    t0 = time.time()
+    try:
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout)
+        out = (p.stdout + p.stderr).decode("utf-8", "ignore")
+        rc = p.returncode
+        note = out.strip().splitlines()[-1][:60] if out.strip() else ""
+    except subprocess.TimeoutExpired:
+        rc, out, note = 1, "", f"超时 {timeout}s"
+    except OSError as e:
+        rc, out, note = 1, "", f"启动失败: {e}"
+    bad = [w for w in BAD_WORDS if w in out]
+    ok = (rc == 0 and not bad)
+    why = []
+    if rc != 0:
+        why.append(f"rc={rc}")
+    if bad:
+        why.append(f"输出含禁止词 {bad}" + ("（疑似假绿）" if rc == 0 else ""))
+    detail = f"{note}" + (f"  ← {'; '.join(why)}" if why else "")
+    return name, ok, rc, time.time() - t0, detail
+
+
+def _copy_for_round(dst):
+    """给某个变异轮次准备独立副本。
+
+    变异脚本会**原地**改坏 battery_guardian.py 再在 finally 里改回来。
+    三个脚本并行跑同一份源码会互相把对方的变异覆盖掉（结果不可信），
+    所以每个轮次各拿一份副本，改的是副本。
+    """
+    os.makedirs(os.path.join(dst, "tests", "mutations"), exist_ok=True)
+    for f in ("battery_guardian.py", "selftest_ui.py"):
+        shutil.copy2(os.path.join(HERE, f), os.path.join(dst, f))
+    for r in (2, 3, 4):
+        fn = f"_mutcheck_round{r}.py"
+        shutil.copy2(os.path.join(HERE, "tests", "mutations", fn),
+                     os.path.join(dst, "tests", "mutations", fn))
+    assets = os.path.join(HERE, "assets")
+    if os.path.isdir(assets):
+        shutil.copytree(assets, os.path.join(dst, "assets"))
+
+
+def _run_round_in_copy(round_no, timeout=900):
+    tmp = tempfile.mkdtemp(prefix=f"bg-mut{round_no}-")
+    try:
+        _copy_for_round(tmp)
+        cmd = [PY, os.path.join(tmp, "tests", "mutations",
+                                f"_mutcheck_round{round_no}.py")]
+        return _run(f"变异 round{round_no}", cmd, tmp, timeout)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def app_running():
@@ -116,28 +167,27 @@ def main():
     print("=" * 70)
     print("battery-guardian 验收入口")
     print("=" * 70)
-    for name, cmd, timeout in commands(skip_mut):
-        t0 = time.time()
-        try:
-            p = subprocess.run(cmd, cwd=HERE, capture_output=True, timeout=timeout)
-            out = (p.stdout + p.stderr).decode("utf-8", "ignore")
-            rc = p.returncode
-            note = out.strip().splitlines()[-1][:60] if out.strip() else ""
-        except subprocess.TimeoutExpired:
-            rc, out, note = 1, "", f"超时 {timeout}s"
-        except OSError as e:
-            rc, out, note = 1, "", f"启动失败: {e}"
-        bad = [w for w in BAD_WORDS if w in out]
-        ok = (rc == 0 and not bad)
-        why = []
-        if rc != 0:
-            why.append(f"rc={rc}")
-        if bad:
-            why.append(f"输出含禁止词 {bad}" + ("（疑似假绿）" if rc == 0 else ""))
-        detail = f"{note}" + (f"  ← {'; '.join(why)}" if why else "")
-        results.append((name, ok, rc, time.time() - t0, detail))
+    def emit(res):
+        name, ok, rc, dt, detail = res
+        results.append((name, ok, rc, dt, detail))
         print(f"  {'PASS' if ok else 'FAIL'}  {name:16s} rc={rc:3d} "
-              f"{time.time() - t0:5.1f}s  {detail[:120]}")
+              f"{dt:5.1f}s  {detail[:120]}")
+
+    for name, cmd, timeout in commands(skip_mut):
+        emit(_run(name, cmd, HERE, timeout))
+
+    if not skip_mut:
+        # 三个变异脚本互相独立，各改各的副本 → 并行。
+        # 实测串行约 11 分钟、并行约 4 分钟（本机 14 核）。
+        if "--serial" in sys.argv:
+            for r in (2, 3, 4):
+                emit(_run_round_in_copy(r))
+        else:
+            from concurrent.futures import ThreadPoolExecutor
+            with ThreadPoolExecutor(max_workers=3) as ex:
+                futs = [ex.submit(_run_round_in_copy, r) for r in (2, 3, 4)]
+                for f in futs:
+                    emit(f.result())
 
     # 源码必须被变异脚本完整还原
     src_after = sha(SRC)

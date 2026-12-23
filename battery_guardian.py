@@ -18,6 +18,7 @@
       python battery_guardian.py --self-test  无界面自检
 """
 
+import atexit
 import contextlib
 import ctypes
 import io
@@ -69,7 +70,7 @@ _force_utf8_console()
 # ---- 元信息：单一来源 ----------------------------------------------------
 # 改这里就够了。build_exe.bat 会读这几个常量自动生成 version_info.txt，
 # 让 exe 属性里的「公司 / 版权 / 版本」跟源码保持一致。
-__version__ = "1.2.0"
+__version__ = "1.2.1"
 __author__ = "CAOHOU"
 __license__ = "MIT"
 __year__ = "2026"
@@ -649,6 +650,17 @@ def _sanitize_config(cfg):
                     f"（必须满足 hint>=nudge>=dialog>=cost>=fail_safe）")
             ordered[k] = clamped
             prev = clamped
+        # 安全线 0% 等于关闭保底层（pct <= 0 只在 0% 成立）。手改 config 写 0
+        # 也要抬回 1，并顺着顺序把上面的线一起托住，别破坏 hint>=...>=fail_safe。
+        if ordered["fail_safe"] < 1:
+            old_fs = ordered["fail_safe"]
+            floor = 1
+            for k in ("fail_safe", "cost", "dialog", "nudge", "hint"):
+                if ordered[k] < floor:
+                    ordered[k] = floor
+                floor = ordered[k]
+            if os.path.isdir(DATA_DIR):
+                log(f"阈值 fail_safe 从 {old_fs} 抬到 1（安全线不能低于 1%，0% 等于关闭保底层）")
         cfg["thresholds"] = ordered
         return cfg
     except Exception:
@@ -682,6 +694,10 @@ def check_thresholds(th):
         vals[k] = raw
     if vals["fail_safe"] > FAIL_SAFE_MAX:
         return f"「安全线」不能超过 {FAIL_SAFE_MAX}%"
+    # 0% 等于把保底层关掉：level_for 判的是 pct <= fail_safe，整数百分比下
+    # 只有 pct=0 才成立——那时机器已经死了。想关保底层请改 enable_fail_safe。
+    if vals["fail_safe"] < 1:
+        return "「安全线」不能低于 1%"
     for a, b in zip(THRESH_KEYS, THRESH_KEYS[1:]):
         if vals[a] < vals[b]:
             return (f"「{THRESH_LABELS[a]}」{vals[a]}% 不能低于"
@@ -703,6 +719,10 @@ def isolated_data(prefix="bg-test-"):
     新增数据路径常量时必须同步改这里，否则契约不完整。
     """
     saved = (DATA_DIR, CFG_PATH, STATS_PATH, LOG_PATH)
+    # 聚合缓存也是数据路径的一部分：不清它，隔离期内的 dedup 消息会在
+    # 退出后（或 atexit 时）写到下一个隔离目录、甚至真实 app.log。
+    saved_pending = dict(_LOG_PENDING)
+    _LOG_PENDING.clear()
     tmp = tempfile.mkdtemp(prefix=prefix)
     globals()["DATA_DIR"] = tmp
     globals()["CFG_PATH"] = os.path.join(tmp, "config.json")
@@ -711,6 +731,11 @@ def isolated_data(prefix="bg-test-"):
     try:
         yield tmp
     finally:
+        # 先把隔离期内的聚合消息写进临时目录（随后整个目录会被删掉），
+        # 再把缓存恢复成进入前的样子——隔离期内的日志不许漏到外面。
+        _log_flush()
+        _LOG_PENDING.clear()
+        _LOG_PENDING.update(saved_pending)
         (globals()["DATA_DIR"], globals()["CFG_PATH"],
          globals()["STATS_PATH"], globals()["LOG_PATH"]) = saved
         shutil.rmtree(tmp, ignore_errors=True)
@@ -1057,6 +1082,12 @@ def _log_flush():
             _log_write(f"[{ts}] {msg}（本分钟共 {count} 次）")
         else:
             _log_write(f"[{ts}] {msg}")
+
+
+# 进程异常退出（未捕获异常 / SystemExit）时把还没落盘的聚合消息写出去。
+# quit() 走的是 log("程序退出（正常）")，那条本身会 flush；这里兜的是
+# 没走到 quit 的路径。kill -9 / 注销 / 断电仍然会丢——那是不可达的。
+atexit.register(_log_flush)
 
 
 def log(msg, dedup=None):
@@ -2649,7 +2680,7 @@ class App:
                      font=self.f_txt).pack(side="left", padx=(self.px(4), 0))
 
         tk.Label(wrap, text="必须满足 提示 ≥ 建议 ≥ 确认框 ≥ 电费 ≥ 安全线，"
-                            f"且安全线不超过 {FAIL_SAFE_MAX}%。",
+                            f"且安全线在 1–{FAIL_SAFE_MAX}% 之间。",
                  bg=C["surface"], fg=C["faint"], font=self.f_sm, anchor="w",
                  justify="left", wraplength=inner_w).pack(fill="x",
                                                           pady=(self.px(12), 0))
@@ -3113,6 +3144,19 @@ def _self_test_body():
     assert _e and "提示" in _e, f"hint < nudge 必须报错，实际 {_e!r}"
     _e = check_thresholds(dict(ok_th, cost=30, fail_safe=20))
     assert _e and "安全线" in _e, f"安全线超过 FAIL_SAFE_MAX 必须报错，实际 {_e!r}"
+    # H-1：安全线 0% 等于关掉保底层（pct <= 0 只在 0% 成立，那时机器已死）
+    _e = check_thresholds(dict(ok_th, fail_safe=0))
+    assert _e and "安全线" in _e, f"安全线=0 必须报错，实际 {_e!r}"
+    _e = check_thresholds(dict(ok_th, cost=0, fail_safe=0))
+    assert _e and "安全线" in _e, f"全 0 也必须报错，实际 {_e!r}"
+    # 手改 config 写 0 同样要抬回 1，并且不破坏顺序
+    _z = _sanitize_config({"thresholds": {"hint": 50, "nudge": 30, "dialog": 20,
+                                         "cost": 10, "fail_safe": 0}})["thresholds"]
+    assert _z["fail_safe"] == 1, f"fail_safe=0 应抬到 1，实际 {_z['fail_safe']}"
+    _z2 = _sanitize_config({"thresholds": {"hint": 0, "nudge": 0, "dialog": 0,
+                                          "cost": 0, "fail_safe": 0}})["thresholds"]
+    assert _z2["fail_safe"] == 1 and _z2["cost"] >= _z2["fail_safe"], \
+        f"全 0 时顺序不能破，实际 {_z2}"
     _e = check_thresholds(dict(ok_th, hint="50"))
     assert _e and "整数" in _e, f"字符串必须报错，实际 {_e!r}"
     _e = check_thresholds(dict(ok_th, hint=101))
@@ -3752,6 +3796,15 @@ def _self_test_body():
     log("收尾")
     _txt = open(LOG_PATH, encoding="utf-8").read()
     assert "甲" in _txt and "乙" in _txt, f"不同 key 不能合并：\n{_txt}"
+
+    # 隔离上下文必须把聚合缓存也隔离：否则 dedup 消息会在退出隔离后
+    # 被下一次普通 log() 带进下一个目录（专家评审 C1/L-1）。
+    _before_keys = set(_LOG_PENDING)
+    with isolated_data("bg-iso-probe-"):
+        log("隔离区内消息", dedup="iso:1")
+    assert not any("隔离区内消息" in v[3] for v in _LOG_PENDING.values()), \
+        f"隔离区内的聚合消息漏到了外面：{_LOG_PENDING}"
+    assert set(_LOG_PENDING) == _before_keys, "隔离前后 pending 的 key 集合应一致"
 
     # 保存重试：目标被短暂占用时不能一次失败就放弃（现场出现过 WinError 5）
     _calls = {"n": 0}
