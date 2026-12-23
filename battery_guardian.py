@@ -69,7 +69,7 @@ _force_utf8_console()
 # ---- 元信息：单一来源 ----------------------------------------------------
 # 改这里就够了。build_exe.bat 会读这几个常量自动生成 version_info.txt，
 # 让 exe 属性里的「公司 / 版权 / 版本」跟源码保持一致。
-__version__ = "1.1.3"
+__version__ = "1.2.0"
 __author__ = "CAOHOU"
 __license__ = "MIT"
 __year__ = "2026"
@@ -653,6 +653,40 @@ def _sanitize_config(cfg):
         return cfg
     except Exception:
         return default_config()
+
+
+# 阈值在界面上的名字与顺序。顺序就是「从高到低」的判定顺序。
+THRESH_KEYS = ("hint", "nudge", "dialog", "cost", "fail_safe")
+THRESH_LABELS = {
+    "hint": "提示变色",
+    "nudge": "建议接电",
+    "dialog": "确认框",
+    "cost": "电费横幅",
+    "fail_safe": "安全线",
+}
+
+
+def check_thresholds(th):
+    """校验一组阈值。合法返回 None，不合法返回给用户看的错误文案。
+
+    设置弹窗和 _sanitize_config 是两套口径：那边是「手改坏了拉回来」（静默压回
+    并记日志），这边是「用户正在填，直接告诉他哪里不对」——不能静默改他刚填的数。
+    """
+    vals = {}
+    for k in THRESH_KEYS:
+        raw = th.get(k)
+        if isinstance(raw, bool) or not isinstance(raw, int):
+            return f"「{THRESH_LABELS[k]}」必须填整数"
+        if not (0 <= raw <= 100):
+            return f"「{THRESH_LABELS[k]}」要在 0–100 之间"
+        vals[k] = raw
+    if vals["fail_safe"] > FAIL_SAFE_MAX:
+        return f"「安全线」不能超过 {FAIL_SAFE_MAX}%"
+    for a, b in zip(THRESH_KEYS, THRESH_KEYS[1:]):
+        if vals[a] < vals[b]:
+            return (f"「{THRESH_LABELS[a]}」{vals[a]}% 不能低于"
+                    f"「{THRESH_LABELS[b]}」{vals[b]}%")
+    return None
 
 
 @contextlib.contextmanager
@@ -1251,6 +1285,7 @@ class App:
         self.failsafe_deadline = 0.0
         self.ledger_win = None
         self.about_win = None
+        self.thresh_win = None
         self.banner = None
         self.fail_win = None
         self.pulse_on = False
@@ -1355,6 +1390,7 @@ class App:
         self.menu.add_checkbutton(label="开机自启", variable=self.autostart_var,
                                   command=self._toggle_autostart)
         self.menu.add_separator()
+        self.menu.add_command(label="电量阈值…", command=self.open_thresholds)
         self.menu.add_command(label=f"关于 {APP_NAME}", command=self.open_about)
         self.menu.add_command(label="退出", command=self.quit)
 
@@ -2400,7 +2436,8 @@ class App:
         pad_x, pad_y = self.px(24), self.px(20)
         wrap.pack(fill="both", expand=True, padx=pad_x, pady=pad_y)
 
-        tk.Label(wrap, text="电量低于安全线", bg=C["red_bg"], fg=C["red"],
+        tk.Label(wrap, text=f"电量低于安全线（{self.cfg['thresholds']['fail_safe']}%）",
+                 bg=C["red_bg"], fg=C["red"],
                  font=self.f_title, anchor="w").pack(fill="x")
         self.fs_num = tk.Label(wrap, text=str(cd), bg=C["red_bg"], fg=C["red"],
                                font=self.f_big, anchor="w")
@@ -2567,6 +2604,114 @@ class App:
                  anchor="w").pack(fill="x", pady=(self.px(4), 0))
 
         self._fit(win, wrap, pad_x, pad_y, inner_w + 2 * pad_x)
+
+    # ------------------------------------------------------------ 电量阈值
+
+    def open_thresholds(self):
+        """右键菜单 →「电量阈值…」：改 5 条线，不用去翻 config.json。
+
+        校验口径和 _sanitize_config 不同：那边是「手改坏了拉回来」，
+        这边是用户正填着，**只报错不静默改**——他刚打的数被悄悄改掉是最气人的。
+        """
+        if self.thresh_win is not None and self.thresh_win.winfo_exists():
+            self.thresh_win.lift()
+            return
+        win = tk.Toplevel(self.root)
+        self.thresh_win = win
+        win.title("电量阈值")
+        win.attributes("-topmost", True)
+        win.resizable(False, False)
+        win.configure(bg=C["surface"])
+        self._set_icon(win)
+
+        inner_w = self.px(360)
+        pad_x, pad_y = self.px(24), self.px(20)
+        wrap = tk.Frame(win, bg=C["surface"])
+        wrap.pack(fill="both", expand=True, padx=pad_x, pady=pad_y)
+
+        tk.Label(wrap, text="电量降到哪条线，就做什么", bg=C["surface"],
+                 fg=C["text"], font=self.f_title, anchor="w").pack(fill="x")
+
+        th = self.cfg["thresholds"]
+        self._thresh_vars = {}
+        for k in THRESH_KEYS:
+            row = tk.Frame(wrap, bg=C["surface"])
+            row.pack(fill="x", pady=(self.px(8), 0))
+            tk.Label(row, text=THRESH_LABELS[k], bg=C["surface"], fg=C["muted"],
+                     font=self.f_txt, width=8, anchor="w").pack(side="left")
+            var = tk.StringVar(value=str(th[k]))
+            self._thresh_vars[k] = var
+            tk.Spinbox(row, from_=0, to=100, textvariable=var, width=5,
+                       font=self.f_txt, bg=C["surface"], fg=C["text"],
+                       buttonbackground=C["surface"], relief="solid", bd=1,
+                       justify="center").pack(side="left")
+            tk.Label(row, text="%", bg=C["surface"], fg=C["muted"],
+                     font=self.f_txt).pack(side="left", padx=(self.px(4), 0))
+
+        tk.Label(wrap, text="必须满足 提示 ≥ 建议 ≥ 确认框 ≥ 电费 ≥ 安全线，"
+                            f"且安全线不超过 {FAIL_SAFE_MAX}%。",
+                 bg=C["surface"], fg=C["faint"], font=self.f_sm, anchor="w",
+                 justify="left", wraplength=inner_w).pack(fill="x",
+                                                          pady=(self.px(12), 0))
+
+        self._thresh_err = tk.Label(wrap, text="", bg=C["surface"], fg=C["red"],
+                                    font=self.f_sm, anchor="w", justify="left",
+                                    wraplength=inner_w)
+        self._thresh_err.pack(fill="x", pady=(self.px(6), 0))
+
+        btns = tk.Frame(wrap, bg=C["surface"])
+        btns.pack(fill="x", pady=(self.px(12), 0))
+        save = tk.Label(btns, text="保存", bg=C["surface_soft"], fg=C["text"],
+                        font=self.f_txt, bd=0, padx=self.px(14), pady=self.px(9),
+                        cursor="hand2")
+        save.pack(side="right")
+        save.bind("<Button-1>", lambda e: self._save_thresholds())
+        cancel = tk.Label(btns, text="取消", bg=C["surface"], fg=C["muted"],
+                          font=self.f_txt, bd=0, padx=self.px(14), pady=self.px(9),
+                          cursor="hand2")
+        cancel.pack(side="right", padx=(0, self.px(8)))
+        cancel.bind("<Button-1>", lambda e: self._close_thresholds())
+
+        self._fit(win, wrap, pad_x, pad_y, inner_w + 2 * pad_x)
+
+    def _close_thresholds(self):
+        if self.thresh_win is not None:
+            try:
+                self.thresh_win.destroy()
+            except tk.TclError:
+                pass
+            self.thresh_win = None
+
+    def _save_thresholds(self):
+        vals = {}
+        for k in THRESH_KEYS:
+            raw = self._thresh_vars[k].get().strip()
+            try:
+                vals[k] = int(raw)
+            except (TypeError, ValueError):
+                self._thresh_err.configure(
+                    text=f"「{THRESH_LABELS[k]}」必须填整数")
+                return
+        err = self._apply_thresholds(vals)
+        if err:
+            self._thresh_err.configure(text=err)
+            return
+        self._close_thresholds()
+
+    def _apply_thresholds(self, vals):
+        """校验 + 落盘 + 记日志。合法返回 None，不合法返回错误文案。"""
+        err = check_thresholds(vals)
+        if err:
+            return err
+        old = self.cfg["thresholds"]
+        changed = [f"{THRESH_LABELS[k]} {old[k]}→{vals[k]}"
+                   for k in THRESH_KEYS if old[k] != vals[k]]
+        self.cfg["thresholds"] = dict(vals)
+        if changed:
+            log("阈值更新：" + "，".join(changed))
+            self._save_cfg()
+            self.render_hud()
+        return None
 
     # ------------------------------------------------------------ 电费账本
 
@@ -2956,6 +3101,24 @@ def _self_test_body():
     assert t["hint"] >= t["nudge"] >= t["dialog"] >= t["cost"] >= t["fail_safe"], t
     assert level_for(45, False, bad_th) != "fail_safe", \
         f"阈值乱序不得让 45% 走保底层，实际 {level_for(45, False, bad_th)}"
+
+    # 阈值设置弹窗的校验（check_thresholds）。和 _sanitize_config 是两套口径：
+    # 那边静默压回并记日志，这边必须报错——不能把用户刚填的数悄悄改掉。
+    ok_th = {"hint": 50, "nudge": 30, "dialog": 20, "cost": 10, "fail_safe": 8}
+    assert check_thresholds(ok_th) is None, check_thresholds(ok_th)
+    assert check_thresholds(dict(ok_th, hint=30, nudge=30)) is None, "相等是合法的"
+    # 先取到变量再断言，别写 `"提示" in check_thresholds(...)`——
+    # 万一返回 None 会变成 TypeError，看不出是「校验没生效」还是「文案不对」。
+    _e = check_thresholds(dict(ok_th, hint=10))
+    assert _e and "提示" in _e, f"hint < nudge 必须报错，实际 {_e!r}"
+    _e = check_thresholds(dict(ok_th, cost=30, fail_safe=20))
+    assert _e and "安全线" in _e, f"安全线超过 FAIL_SAFE_MAX 必须报错，实际 {_e!r}"
+    _e = check_thresholds(dict(ok_th, hint="50"))
+    assert _e and "整数" in _e, f"字符串必须报错，实际 {_e!r}"
+    _e = check_thresholds(dict(ok_th, hint=101))
+    assert _e and "0–100" in _e, f"越界必须报错，实际 {_e!r}"
+    _e = check_thresholds(dict(ok_th, hint=True))
+    assert _e and "整数" in _e, f"bool 是 int 子类，必须显式拒绝，实际 {_e!r}"
 
     # P2-1：pinned 是唯一漏净化的下游字段，手写 "false" 会被 bool() 当成 True
     for raw in ("false", "off", "no", "0", 0):

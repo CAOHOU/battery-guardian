@@ -67,7 +67,7 @@
 | 鼠标移开 1.5 秒 | 自动收起（安全档位且未固定时） |
 | 单击 | 切换"固定展开" |
 | 双击 | 打开电费账本 |
-| 右键 | 安静 30 分钟 / 1 小时 / 到明早 / 退出 |
+| 右键 | 电费账本 / 安静 30 分钟 / 1 小时 / 到明早 / 开机自启 / 电量阈值… / 关于 / 退出 |
 
 ---
 
@@ -193,7 +193,7 @@ gh release create v1.1 dist/BatteryGuardian.exe \
 **实测（本机）**
 
 - 源码运行：浮条四档状态（已接电 / 45% / 15% / 5%）、确认框、休眠倒计时、账本、L4 横幅
-- 吸附收起：右吸附 / 左吸附 / 收起 / 展开 / 固定 / 拖离，`selftest_ui.py` **123 个断言调用点、实跑 218 项**，连续多轮全通过
+- 吸附收起：右吸附 / 左吸附 / 收起 / 展开 / 固定 / 拖离，`selftest_ui.py` **147 个断言调用点、实跑 243 项**，连续多轮全通过
   （两个数不一样：同一个 `check()` 会在多个电量档位里被重复执行，所以实跑条数多于代码里的调用点）
 - 自动收起：启动 5 秒宽限期后，鼠标不在浮条上会自行收成彩条
 - exe：`--where` / `--once` / `--self-test` 与 GUI 启动、自动收起、确认框、窗口图标
@@ -350,6 +350,11 @@ gh release create v1.1 dist/BatteryGuardian.exe \
 
 ## 配置
 
+**改阈值不用去翻 config.json**：右键浮条 →「电量阈值…」，5 条线（提示变色 / 建议接电 /
+确认框 / 电费横幅 / 安全线）都能在弹窗里改，保存即生效并写回 `config.json`。
+弹窗会校验「提示 ≥ 建议 ≥ 确认框 ≥ 电费 ≥ 安全线」且安全线 ≤ 15%，不合法就直接告诉你
+哪两个数冲突——不会静默把你填的数改掉。
+
 `data/config.json`（**首次改动配置时才写出**——比如拖动浮条、点击固定或退出程序；
 不动它就一直用内置默认值，文件本身不存在）：
 
@@ -365,7 +370,7 @@ gh release create v1.1 dist/BatteryGuardian.exe \
 | `sound_on_dialog` | `true` | L3 确认框弹出时响一声 |
 | `sound_on_failsafe` | `true` | L6 休眠倒计时弹出时响一声（更急的音色） |
 | `fail_safe_countdown` | `60` | 休眠倒计时秒数 |
-| `dialog_regrow_seconds` | `60` | 对话框被无视后多久再放大一次 |
+| `dialog_regrow_seconds` | `30` | 对话框被无视后多久再放大一次 |
 | `poll_seconds` | `5` | 电量轮询间隔 |
 | `capacity_wh` / `kwh_price` / `battery_price` / `battery_cycles` | 见上 | 账本参数 |
 
@@ -411,7 +416,7 @@ python selftest_verify.py
 ```
 battery-guardian/
   battery_guardian.py   全部逻辑，单文件
-  selftest_ui.py        界面冒烟测试（123 个断言调用点 / 实跑 218 项）
+  selftest_ui.py        界面冒烟测试（147 个断言调用点 / 实跑 243 项）
   selftest_layout.py    布局矩阵测试（12 种屏幕 × DPI）
   selftest_verify.py    打包验证不得碰真实数据
   verify_exe.py         打包后自动验证 exe（build_exe.bat 调用）

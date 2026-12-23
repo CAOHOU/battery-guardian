@@ -89,7 +89,7 @@ def make_app(root, pct, dock):
 def teardown(app):
     app._alive = False
     for w in (app.hud, app.dialog, app.failsafe_win, app.banner,
-              app.ledger_win, app.about_win, app.fail_win):
+              app.ledger_win, app.about_win, app.fail_win, app.thresh_win):
         if w is not None:
             try:
                 w.destroy()
@@ -496,6 +496,63 @@ def run_hover_loop(root):
         check("无动作时不改变状态", app.collapsed == before)
     finally:
         app._hover_decision = orig
+
+    teardown(app)
+    pump(root, 0.2)
+
+
+def run_thresholds_dialog(root):
+    """右键菜单 → 电量阈值…：改 5 条线，校验不过要报错且不落盘。
+
+    校验用 check_thresholds，和 _sanitize_config 是两套口径：
+    那边静默压回，这边必须报错——不能把用户刚填的数悄悄改掉。
+    """
+    app = make_app(root, 80, "right")
+    pump(root, 0.4)
+    stage("阈值设置弹窗")
+
+    labels = []
+    for i in range(app.menu.index("end") + 1):
+        try:
+            labels.append(app.menu.entrycget(i, "label"))
+        except tk.TclError:
+            pass
+    check("右键菜单里有「电量阈值…」", "电量阈值…" in labels, str(labels))
+
+    app.open_thresholds()
+    pump(root, 0.3)
+    check("弹窗已打开", app.thresh_win is not None)
+    check("弹窗尺寸正常",
+          app.thresh_win.winfo_width() > 200 and app.thresh_win.winfo_height() > 150,
+          f"{app.thresh_win.winfo_width()}x{app.thresh_win.winfo_height()}")
+    check("初始值等于当前配置",
+          app._thresh_vars["fail_safe"].get() == str(app.cfg["thresholds"]["fail_safe"]),
+          app._thresh_vars["fail_safe"].get())
+
+    # 非法：提示低于建议 → 报错、不改配置、窗口不关
+    app._thresh_vars["hint"].set("10")
+    app._thresh_vars["nudge"].set("30")
+    app._save_thresholds()
+    pump(root, 0.1)
+    check("非法输入要报错", app._thresh_err.cget("text") != "",
+          app._thresh_err.cget("text"))
+    check("非法输入不改配置", app.cfg["thresholds"]["hint"] == 50,
+          str(app.cfg["thresholds"]["hint"]))
+    check("非法输入不关窗", app.thresh_win is not None)
+
+    # 合法：改安全线 8 → 5，落盘（demo 下 _save_cfg 不写盘，先关掉 demo）
+    app.demo = False
+    app._thresh_vars["hint"].set("50")
+    app._thresh_vars["fail_safe"].set("5")
+    app._save_thresholds()
+    pump(root, 0.3)
+    check("合法输入已写入内存配置", app.cfg["thresholds"]["fail_safe"] == 5,
+          str(app.cfg["thresholds"]["fail_safe"]))
+    check("合法输入后窗口关闭", app.thresh_win is None)
+    saved = bg._load_json(bg.CFG_PATH, {})
+    check("已落盘到 config.json",
+          saved.get("thresholds", {}).get("fail_safe") == 5,
+          str(saved.get("thresholds")))
 
     teardown(app)
     pump(root, 0.2)
@@ -1299,6 +1356,7 @@ def _main_body(tmp):
     run_escalation_l3(root)
     run_hover_loop(root)
     run_esc_timer(root)
+    run_thresholds_dialog(root)
     run_dialog_grow(root)
     run_event_wiring(root)
     run_esc_escape(root)
