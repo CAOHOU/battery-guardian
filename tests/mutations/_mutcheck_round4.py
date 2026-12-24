@@ -154,11 +154,31 @@ def preflight():
         print(f"  rc={rc}  输出尾部: {out.strip()[-200:]}")
     return ok
 
+_UI_PREFLIGHT = {"done": False, "ok": False}
+
+
+def ui_preflight():
+    """selftest_ui 本身必须先能跑通，否则「rc != 0」分不清是变异抓到了，
+    还是 Tk 根本起不来。runner 上没有 tkinter 时，全部变异都会被误记为
+    「捕获 ✓」——那是假绿（专家评审 L-7）。每个脚本最多跑一次，之后缓存结果。
+    """
+    if not _UI_PREFLIGHT["done"]:
+        rc, out = run([PY, "selftest_ui.py"])
+        _UI_PREFLIGHT["ok"] = (rc == 0 and "全部通过" in out)
+        if not _UI_PREFLIGHT["ok"]:
+            print("  [环境错误] selftest_ui 基线未通过，无法用它兜底（不是变异抓到的）：")
+            print(f"    rc={rc} 尾部: {out.strip()[-200:]}")
+        _UI_PREFLIGHT["done"] = True
+    return _UI_PREFLIGHT["ok"]
+
+
 def main():
     if not check_anchors():
         return 1
     if not preflight():
         print("基线自检不健康，拒绝继续（否则全部变异都会假绿）")
+        return 1
+    if not ui_preflight():
         return 1
     orig = open(SRC, encoding="utf-8").read()
     caught = 0

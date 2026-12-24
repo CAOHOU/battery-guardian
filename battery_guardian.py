@@ -70,7 +70,7 @@ _force_utf8_console()
 # ---- 元信息：单一来源 ----------------------------------------------------
 # 改这里就够了。build_exe.bat 会读这几个常量自动生成 version_info.txt，
 # 让 exe 属性里的「公司 / 版权 / 版本」跟源码保持一致。
-__version__ = "1.2.1"
+__version__ = "1.2.2"
 __author__ = "CAOHOU"
 __license__ = "MIT"
 __year__ = "2026"
@@ -528,7 +528,9 @@ def _migrate_config(cfg, saved_rev):
             if cfg.get(key) == old:
                 cfg[key] = new
                 changed.append(f"{key}: {old:g} → {new:g}")
-    cfg["config_rev"] = CONFIG_REV
+    # 不能把更高的 rev 写回当前版本：用户装过更新版本（rev>CONFIG_REV）再回退，
+    # 这里降级成 2 的话，以后再升级会重跑已完成的迁移（专家评审 M-3）。
+    cfg["config_rev"] = max(rev, CONFIG_REV)
     if changed:
         log("配置迁移 rev%d → rev%d：%s" % (rev, CONFIG_REV, "；".join(changed)))
     return cfg
@@ -1508,15 +1510,16 @@ class App:
         self._save_cfg()
 
     def _save_cfg(self):
+        """写 config.json。返回是否写成功（demo 不落盘，视为成功）。"""
         # demo 也不能写真实 config：拖一下浮条就把用户真实的窗口位置改掉了。
         # 这是第三条写盘路径——tick 和 quit 守住了，这条原来漏了。
         if self.demo:
-            return
+            return True
         self.cfg["dock_edge"] = self.dock_edge
         self.cfg["pinned"] = self.pinned
         self.cfg["hud_pos"] = [self.free_x if self.free_x is not None else self.hud_x,
                                self.hud_y]
-        _save_json(CFG_PATH, self.cfg)
+        return _save_json(CFG_PATH, self.cfg)
 
     def _can_collapse(self):
         """收起与「常驻可见」是冲突的：只有不缺电的时候才允许藏起来。"""
@@ -2341,8 +2344,10 @@ class App:
             self._mark_clean_day()
             self.render_hud()
             return
-        log(f"声称已插电但未检测到 pct={pct}",
-            dedup=f"claim_fail:{pct}")
+        # 点击本身先留痕（每次点击都算），但**不在这里判失败**：
+        # 600ms 后的复查可能成功。提前写「未检测到」会让一次成功在日志里
+        # 留下一条失败 + 一条成功，复盘成功率被系统性低估（专家评审 M-2）。
+        log(f"声称已插电 pct={pct}", dedup=f"claim_click:{pct}")
         # 不要立刻判死。插上电源到 Windows 上报 AC 之间有延迟（驱动上报、
         # 电源策略轮询），「插上就点」很容易撞在这个窗口里。
         # 现场证据：29 天里这个按钮 188 次点击、0 次成功——如果只是用户点错，
@@ -2373,6 +2378,9 @@ class App:
                 self.render_hud()
                 return
             self._shake()
+            # 只有复查也读不到，才写「未检测到」——这一行才是真正的失败证据。
+            log(f"声称已插电但未检测到 pct={pct}",
+                dedup=f"claim_fail:{pct}")
             self.tip.configure(text="检测到还没插电。插上电源后这个窗口会自己消失。",
                                fg=C["red"])
             self.btn.configure(text="还没插上 —— 再去试一次",
@@ -2487,6 +2495,12 @@ class App:
 
     def _fs_tick(self):
         if self.failsafe_win is None:
+            return
+        # 阈值可能在倒计时期间被改低（_apply_thresholds 会主动收窗，这里兜底）：
+        # 已经不满足安全线条件就别继续倒数到休眠。
+        pct = self.power.get("pct")
+        if pct is not None and level_for(pct, False, self.cfg) != "fail_safe":
+            self._close_failsafe()
             return
         left = int(self.failsafe_deadline - time.time())
         if left <= 0:
@@ -2730,19 +2744,44 @@ class App:
         self._close_thresholds()
 
     def _apply_thresholds(self, vals):
-        """校验 + 落盘 + 记日志。合法返回 None，不合法返回错误文案。"""
+        """校验 + 落盘 + 重算界面状态。合法返回 None，不合法返回错误文案。"""
         err = check_thresholds(vals)
         if err:
             return err
         old = self.cfg["thresholds"]
         changed = [f"{THRESH_LABELS[k]} {old[k]}→{vals[k]}"
                    for k in THRESH_KEYS if old[k] != vals[k]]
+        if not changed:
+            return None
         self.cfg["thresholds"] = dict(vals)
-        if changed:
-            log("阈值更新：" + "，".join(changed))
-            self._save_cfg()
-            self.render_hud()
+        if not self._save_cfg():
+            # 写不进去就回滚，别让内存和磁盘分家（专家评审 M-4）
+            self.cfg["thresholds"] = old
+            return "保存失败：config.json 写不进去（可能被占用），请重试"
+        log("阈值更新：" + "，".join(changed))
+        self.render_hud()
+        self._reconcile_windows()
         return None
+
+    def _reconcile_windows(self):
+        """阈值变了，按旧阈值开的窗口要跟着变。
+
+        安全线从 8 降到 5 时，正在跑的休眠倒计时不能还按旧线走到点休眠；
+        确认框、横幅同理（专家评审 M-1）。
+        """
+        pct = self.power.get("pct")
+        if pct is None:
+            return
+        level = level_for(pct, self.power.get("ac"), self.cfg)
+        self.level = level
+        if level != "fail_safe" and self.failsafe_win is not None:
+            self._close_failsafe()
+        if level != "dialog" and self.dialog is not None:
+            self._close_dialog()
+        th = self.cfg["thresholds"]
+        if self.banner is not None and (
+                not self.cfg.get("enable_cost_layer") or pct > th["cost"]):
+            self._hide_banner()
 
     # ------------------------------------------------------------ 电费账本
 
@@ -3190,6 +3229,13 @@ def _self_test_body():
     c_done = load_config()
     assert c_done["dialog_regrow_seconds"] == 60.0, \
         f"已迁移过的配置不该再改，实际 {c_done['dialog_regrow_seconds']}"
+
+    # 更高版本的 config（rev > CONFIG_REV）不能被降级成当前版本号，
+    # 否则以后再升级会重跑已完成的迁移（专家评审 M-3）。
+    _save_json(CFG_PATH, {"dialog_regrow_seconds": 60.0, "config_rev": CONFIG_REV + 1})
+    c_future = load_config()
+    assert c_future["config_rev"] == CONFIG_REV + 1, \
+        f"更高的 rev 不能被降级，实际 {c_future['config_rev']}"
 
     _stage("连续天数")
     # 连续天数：断一天必须从头计。delta == 1 改成 <= 2 会让断档也算连续。

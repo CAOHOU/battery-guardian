@@ -581,6 +581,63 @@ def run_thresholds_dialog(root):
     pump(root, 0.2)
 
 
+def run_threshold_reconcile(root):
+    """改阈值后已开的窗口要跟着变（M-1）；写盘失败要回滚并报错（M-4）。"""
+    # 7% + 默认安全线 8% → 保底层档
+    app = make_app(root, 7, "right")
+    pump(root, 0.4)
+    stage("改阈值后的状态收敛")
+    check("前置：7% 落在保底层", app.level == "fail_safe", app.level)
+
+    app.cfg["fail_safe_countdown"] = 999
+    app._open_failsafe()
+    pump(root, 0.3)
+    check("前置：保底层窗口已开", app.failsafe_win is not None)
+
+    # 安全线降到 5 → 7% 不该再算保底层，倒计时窗口要收掉
+    new_th = dict(app.cfg["thresholds"])
+    new_th["fail_safe"] = 5
+    err = app._apply_thresholds(new_th)
+    pump(root, 0.3)
+    check("改阈值不报错", err is None, str(err))
+    check("保底层窗口已关闭", app.failsafe_win is None)
+    check("等级已重算为 dialog", app.level == "dialog", app.level)
+
+    # 确认框同理：15% 在 dialog 档，把 dialog 降到 10 → 等级变 nudge，框要关
+    teardown(app)
+    pump(root, 0.2)
+    app = make_app(root, 15, "right")
+    pump(root, 0.4)
+    check("前置：15% 落在确认框档", app.level == "dialog", app.level)
+    app._open_dialog()
+    pump(root, 0.3)
+    check("前置：确认框已开", app.dialog is not None)
+    new_th = dict(app.cfg["thresholds"])
+    new_th["dialog"] = 10
+    err = app._apply_thresholds(new_th)
+    pump(root, 0.3)
+    check("确认框随阈值关闭", app.dialog is None)
+    check("等级已重算为 nudge", app.level == "nudge", app.level)
+
+    # 写盘失败：回滚配置并返回错误（M-4）
+    old_save = bg._save_json
+    bg._save_json = lambda *a, **k: False
+    try:
+        app.demo = False
+        before = dict(app.cfg["thresholds"])
+        new_th = dict(before)
+        new_th["fail_safe"] = 6
+        err = app._apply_thresholds(new_th)
+    finally:
+        bg._save_json = old_save
+    check("写盘失败要报错", err and "保存失败" in err, str(err))
+    check("写盘失败要回滚", app.cfg["thresholds"] == before,
+          str(app.cfg["thresholds"]))
+
+    teardown(app)
+    pump(root, 0.2)
+
+
 def run_esc_timer(root):
     """ESC 长按计时必须能被抬手取消。
 
@@ -883,11 +940,13 @@ def run_claim_logging(root):
     # 走不到 read_power。这里要测真实分支，必须先置空。
     app.demo_pct = None
     try:
-        # 没插电时点按钮 → 必须记「声称已插电但未检测到」
+        # 没插电时点按钮 → 点击先记「声称已插电」，600ms 复查也失败才记「未检测到」
         bg.read_power = lambda: {"ac": False, "pct": 15, "secs": None,
                                  "charging": False, "has_battery": True}
         app._on_claim_plugged()
-        pump(root, 0.2)
+        pump(root, 0.9)
+        check("点击本身留痕", any(m.startswith("声称已插电 pct=") for m in logs),
+              str(logs))
         check("没插电时留痕",
               any("声称已插电但未检测到" in m for m in logs), str(logs))
 
@@ -928,6 +987,8 @@ def run_claim_logging(root):
         pump(root, 0.9)
         check("600ms 后读到 AC 算成功",
               any("延迟复查" in m for m in logs), str(logs))
+        check("延迟复查成功不记失败",
+              not any("未检测到" in m for m in logs), str(logs))
         check("延迟复查成功后确认框关闭", app.dialog is None)
     finally:
         bg.log = orig_log
@@ -1380,6 +1441,7 @@ def _main_body(tmp):
     run_hover_loop(root)
     run_esc_timer(root)
     run_thresholds_dialog(root)
+    run_threshold_reconcile(root)
     run_dialog_grow(root)
     run_event_wiring(root)
     run_esc_escape(root)

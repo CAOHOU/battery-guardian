@@ -74,9 +74,13 @@ def commands(skip_mut):
 def _run(name, cmd, cwd, timeout):
     """跑一条命令，返回统一的结果元组。"""
     t0 = time.time()
+    # 子进程一律 UTF-8：产品模块 import 时会 reconfigure stdout，但
+    # selftest_isolation / 变异脚本不 import 产品，中文 Windows 上它们
+    # 按 cp936 输出——父进程按 utf-8 解会全丢（专家评审 L-5）。
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
     try:
-        p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout)
-        out = (p.stdout + p.stderr).decode("utf-8", "ignore")
+        p = subprocess.run(cmd, cwd=cwd, capture_output=True, timeout=timeout, env=env)
+        out = (p.stdout + p.stderr).decode("utf-8", "replace")
         rc = p.returncode
         note = out.strip().splitlines()[-1][:60] if out.strip() else ""
     except subprocess.TimeoutExpired:
