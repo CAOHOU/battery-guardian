@@ -41,7 +41,7 @@ jobs:
         run: |
           python -c "import sys, tkinter; print(sys.version); print('tkinter OK', tkinter.TkVersion)"
 
-      - name: 源码自检（212 条断言）
+      - name: 源码自检
         run: python battery_guardian.py --self-test
 
       - name: 数据隔离回归（源码模式）

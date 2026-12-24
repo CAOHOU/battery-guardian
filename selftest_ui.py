@@ -410,7 +410,7 @@ def run_escalation_l3(root):
     原来 run_dialog_grow() 是**直接调 app._push_dialog()** 的，绕过了
     _handle_escalation 里那个 `elif now >= self.dialog_next_push` 判断。
     于是「放大之后长什么样」测了，「什么情况下该放大」没测：
-    把 >= 改成 >、或者把 dialog_next_push 的赋值删掉，212 条断言一条都不会红。
+    把 >= 改成 >、或者把 dialog_next_push 的赋值删掉，断言一条都不会红。
     """
     app = make_app(root, 18, "right")          # 18% 落在 dialog 档
     pump(root, 0.5)
